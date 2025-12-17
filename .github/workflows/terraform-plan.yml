@@ -1,0 +1,140 @@
+name: Terraform Plan
+
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'infra/terraform/**'
+      - '.github/workflows/terraform-plan.yml'
+
+env:
+  TF_IN_AUTOMATION: true
+  TF_INPUT: false
+  
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  terraform-plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./infra/terraform
+        
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: "~> 1.6"
+
+    - name: Cache Terraform
+      uses: actions/cache@v3
+      with:
+        path: |
+          ~/.terraform.d/plugin-cache
+        key: ${{ runner.os }}-terraform-${{ hashFiles('**/.terraform.lock.hcl') }}
+        restore-keys: |
+          ${{ runner.os }}-terraform-
+
+    - name: Configure Terraform plugin cache
+      run: |
+        mkdir -p ~/.terraform.d/plugin-cache
+        echo 'plugin_cache_dir = "$HOME/.terraform.d/plugin-cache"' > ~/.terraformrc
+
+    - name: Create OCI Private Key File
+      run: |
+        echo '${{ secrets.OCI_PRIVATE_KEY }}' | base64 -d > /tmp/oci_private_key.pem
+        chmod 600 /tmp/oci_private_key.pem
+      shell: bash
+
+    - name: Terraform Format Check
+      id: fmt
+      run: terraform fmt -check -recursive
+      continue-on-error: true
+
+    - name: Terraform Init
+      id: init
+      run: terraform init
+      env:
+        TF_VAR_tenancy_ocid: ${{ secrets.OCI_TENANCY_OCID }}
+        TF_VAR_user_ocid: ${{ secrets.OCI_USER_OCID }}
+        TF_VAR_fingerprint: ${{ secrets.OCI_FINGERPRINT }}
+        TF_VAR_private_key: ${{ secrets.OCI_PRIVATE_KEY }}
+        TF_VAR_region: ${{ secrets.OCI_REGION }}
+        TF_VAR_compartment_ocid: ${{ secrets.OCI_COMPARTMENT_OCID }}
+
+    - name: Terraform Validate
+      id: validate
+      run: terraform validate
+
+    - name: Create SSH Key for Plan
+      run: |
+        # Use a dummy SSH key for planning (not used in actual deployment during plan)
+        echo "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7..." > /tmp/dummy_key.pub
+      shell: bash
+
+    - name: Terraform Plan
+      id: plan
+      run: |
+        terraform plan \
+          -var="tenancy_ocid=${{ secrets.OCI_TENANCY_OCID }}" \
+          -var="user_ocid=${{ secrets.OCI_USER_OCID }}" \
+          -var="fingerprint=${{ secrets.OCI_FINGERPRINT }}" \
+          -var="private_key=${{ secrets.OCI_PRIVATE_KEY }}" \
+          -var="region=${{ secrets.OCI_REGION }}" \
+          -var="compartment_ocid=${{ secrets.OCI_COMPARTMENT_OCID }}" \
+          -var='ssh_authorized_keys=["ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7... dummy-key"]' \
+          -no-color \
+          -out=tfplan
+      continue-on-error: true
+
+    - name: Upload Plan Artifact
+      uses: actions/upload-artifact@v3
+      if: steps.plan.outcome == 'success'
+      with:
+        name: terraform-plan
+        path: infra/terraform/tfplan
+        retention-days: 5
+
+    - name: Comment PR
+      uses: actions/github-script@v7
+      if: github.event_name == 'pull_request'
+      with:
+        script: |
+          const output = `#### Terraform Format and Style 🖌\`${{ steps.fmt.outcome }}\`
+          #### Terraform Initialization ⚙️\`${{ steps.init.outcome }}\`
+          #### Terraform Validation 🤖\`${{ steps.validate.outcome }}\`
+          #### Terraform Plan 📖\`${{ steps.plan.outcome }}\`
+
+          <details><summary>Show Plan</summary>
+
+          \`\`\`terraform
+          ${{ steps.plan.outputs.stdout }}
+          \`\`\`
+
+          </details>
+
+          *Pushed by: @${{ github.actor }}, Action: \`${{ github.event_name }}\`*`;
+
+          github.rest.issues.createComment({
+            issue_number: context.issue.number,
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            body: output
+          })
+
+    - name: Cleanup
+      if: always()
+      run: |
+        rm -f /tmp/oci_private_key.pem
+        rm -f /tmp/dummy_key.pub
+      shell: bash
+
+    - name: Terraform Plan Status
+      if: steps.plan.outcome == 'failure'
+      run: exit 1

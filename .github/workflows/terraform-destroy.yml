@@ -1,0 +1,181 @@
+name: Terraform Destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type "destroy" to confirm infrastructure destruction'
+        required: true
+        default: ''
+      reason:
+        description: 'Reason for destroying infrastructure'
+        required: true
+        default: ''
+
+env:
+  TF_IN_AUTOMATION: true
+  TF_INPUT: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  terraform-destroy:
+    name: Terraform Destroy
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: ./infra/terraform
+
+    steps:
+    - name: Validate Inputs
+      run: |
+        if [ "${{ github.event.inputs.confirm }}" != "destroy" ]; then
+          echo "❌ Confirmation required: please type 'destroy' to proceed"
+          exit 1
+        fi
+        
+        if [ -z "${{ github.event.inputs.reason }}" ]; then
+          echo "❌ Reason required: please provide a reason for destroying the infrastructure"
+          exit 1
+        fi
+        
+        echo "✅ Confirmation received: ${{ github.event.inputs.confirm }}"
+        echo "📝 Reason: ${{ github.event.inputs.reason }}"
+
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: "~> 1.6"
+        terraform_wrapper: false
+
+    - name: Cache Terraform
+      uses: actions/cache@v3
+      with:
+        path: |
+          ~/.terraform.d/plugin-cache
+        key: ${{ runner.os }}-terraform-${{ hashFiles('**/.terraform.lock.hcl') }}
+        restore-keys: |
+          ${{ runner.os }}-terraform-
+
+    - name: Configure Terraform plugin cache
+      run: |
+        mkdir -p ~/.terraform.d/plugin-cache
+        echo 'plugin_cache_dir = "$HOME/.terraform.d/plugin-cache"' > ~/.terraformrc
+
+    - name: Create OCI Private Key File
+      run: |
+        echo '${{ secrets.OCI_PRIVATE_KEY }}' | base64 -d > /tmp/oci_private_key.pem
+        chmod 600 /tmp/oci_private_key.pem
+      shell: bash
+
+    - name: Setup SSH Key
+      run: |
+        mkdir -p ~/.ssh
+        echo '${{ secrets.SSH_PRIVATE_KEY }}' | base64 -d > ~/.ssh/id_rsa
+        echo '${{ secrets.SSH_PUBLIC_KEY }}' > ~/.ssh/id_rsa.pub
+        chmod 600 ~/.ssh/id_rsa
+        chmod 644 ~/.ssh/id_rsa.pub
+      shell: bash
+
+    - name: Terraform Init
+      id: init
+      run: terraform init
+      env:
+        TF_VAR_tenancy_ocid: ${{ secrets.OCI_TENANCY_OCID }}
+        TF_VAR_user_ocid: ${{ secrets.OCI_USER_OCID }}
+        TF_VAR_fingerprint: ${{ secrets.OCI_FINGERPRINT }}
+        TF_VAR_private_key: ${{ secrets.OCI_PRIVATE_KEY }}
+        TF_VAR_region: ${{ secrets.OCI_REGION }}
+        TF_VAR_compartment_ocid: ${{ secrets.OCI_COMPARTMENT_OCID }}
+
+    - name: Get Current Infrastructure Info
+      id: current
+      run: |
+        # Try to get current outputs for documentation
+        if terraform state list | grep -q "oci_core_instance.minecraft_server"; then
+          PUBLIC_IP=$(terraform output -raw public_ip 2>/dev/null || echo "N/A")
+          INSTANCE_ID=$(terraform output -raw instance_id 2>/dev/null || echo "N/A")
+          echo "public_ip=$PUBLIC_IP" >> $GITHUB_OUTPUT
+          echo "instance_id=$INSTANCE_ID" >> $GITHUB_OUTPUT
+          echo "has_infrastructure=true" >> $GITHUB_OUTPUT
+        else
+          echo "has_infrastructure=false" >> $GITHUB_OUTPUT
+        fi
+      continue-on-error: true
+
+    - name: Backup Server Data (if accessible)
+      if: steps.current.outputs.has_infrastructure == 'true' && steps.current.outputs.public_ip != 'N/A'
+      run: |
+        PUBLIC_IP="${{ steps.current.outputs.public_ip }}"
+        echo "🔄 Attempting to backup server data before destruction..."
+        
+        # Try to connect and create a backup
+        timeout 60 ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 ubuntu@$PUBLIC_IP "
+          if [ -d /opt/minecraft ]; then
+            echo 'Creating final backup...'
+            sudo -u minecraft mkdir -p /opt/minecraft/final_backup
+            sudo -u minecraft tar -czf /opt/minecraft/final_backup/pre_destroy_backup_\$(date +%Y%m%d_%H%M%S).tar.gz -C /opt/minecraft --exclude='final_backup' --exclude='*.jar.backup.*' .
+            echo 'Backup created in /opt/minecraft/final_backup/'
+            ls -la /opt/minecraft/final_backup/
+          else
+            echo 'No minecraft directory found'
+          fi
+        " || echo "⚠️ Could not create backup - server may not be accessible"
+
+    - name: Terraform Destroy Plan
+      id: destroy_plan
+      run: |
+        terraform plan -destroy \
+          -var="tenancy_ocid=${{ secrets.OCI_TENANCY_OCID }}" \
+          -var="user_ocid=${{ secrets.OCI_USER_OCID }}" \
+          -var="fingerprint=${{ secrets.OCI_FINGERPRINT }}" \
+          -var="private_key=${{ secrets.OCI_PRIVATE_KEY }}" \
+          -var="region=${{ secrets.OCI_REGION }}" \
+          -var="compartment_ocid=${{ secrets.OCI_COMPARTMENT_OCID }}" \
+          -var="ssh_authorized_keys=[\"${{ secrets.SSH_PUBLIC_KEY }}\"]" \
+          -out=destroy.tfplan
+
+    - name: Terraform Destroy
+      id: destroy
+      run: terraform apply -auto-approve destroy.tfplan
+
+    - name: Create Destruction Summary
+      run: |
+        cat << EOF >> $GITHUB_STEP_SUMMARY
+        # 💥 Infrastructure Destroyed
+
+        ## 📋 Destruction Details
+        - **Reason**: ${{ github.event.inputs.reason }}
+        - **Triggered by**: @${{ github.actor }}
+        - **Timestamp**: $(date)
+        - **Previous Public IP**: ${{ steps.current.outputs.public_ip || 'N/A' }}
+        - **Previous Instance ID**: ${{ steps.current.outputs.instance_id || 'N/A' }}
+
+        ## ⚠️ Important Notes
+        - All server data has been permanently deleted
+        - Any backups were attempted before destruction
+        - To redeploy, push changes to main branch or run the apply workflow
+
+        ## 🔄 To Recreate Infrastructure
+        1. Push changes to the main branch, OR
+        2. Run the "Terraform Apply" workflow manually
+        3. Wait for deployment to complete
+        4. Restore any backed-up server data if needed
+
+        ---
+        *Infrastructure destroyed at: $(date)*
+        EOF
+
+    - name: Cleanup Sensitive Files
+      if: always()
+      run: |
+        rm -f /tmp/oci_private_key.pem
+        rm -f ~/.ssh/id_rsa
+        rm -f ~/.ssh/id_rsa.pub
+      shell: bash

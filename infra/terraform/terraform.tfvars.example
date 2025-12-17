@@ -1,0 +1,32 @@
+# Example Terraform variables file
+# Copy this file to terraform.tfvars and update with your values
+
+# OCI Authentication (use GitHub Secrets in CI/CD)
+tenancy_ocid     = "ocid1.tenancy.oc1..example"
+user_ocid        = "ocid1.user.oc1..example"
+fingerprint      = "aa:bb:cc:dd:ee:ff:gg:hh:ii:jj:kk:ll:mm:nn:oo:pp"
+compartment_ocid = "ocid1.compartment.oc1..example"
+region           = "us-ashburn-1"
+
+# SSH Public Keys (add your SSH public key content)
+ssh_authorized_keys = [
+  "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC... your-ssh-key"
+]
+
+# Server Configuration
+server_name        = "minecraft-purpur"
+instance_shape     = "VM.Standard.A1.Flex"  # Always Free eligible
+instance_ocpus     = 2                       # Max 4 for Always Free A1.Flex
+instance_memory_in_gbs = 12                  # Max 24 for Always Free A1.Flex
+boot_volume_size_in_gbs = 50                 # Max 200 total for Always Free
+
+# Network Security (restrict SSH access for better security)
+allowed_ssh_cidr       = "YOUR_IP_ADDRESS/32"  # Replace with your IP
+allowed_minecraft_cidr = "0.0.0.0/0"          # Allow Minecraft from anywhere
+minecraft_port         = 25565
+
+# Minecraft Server Settings
+minecraft_version = "1.20.4"
+purpur_build     = ""      # Leave empty for latest
+minecraft_memory = "4G"    # Adjust based on available RAM
+server_timezone  = "UTC"

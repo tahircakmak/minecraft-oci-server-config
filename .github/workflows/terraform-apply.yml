@@ -1,0 +1,199 @@
+name: Terraform Apply
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'infra/terraform/**'
+      - '.github/workflows/terraform-apply.yml'
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type "apply" to confirm deployment'
+        required: true
+        default: ''
+
+env:
+  TF_IN_AUTOMATION: true
+  TF_INPUT: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  terraform-apply:
+    name: Terraform Apply
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: ./infra/terraform
+
+    steps:
+    - name: Validate Confirmation
+      if: github.event_name == 'workflow_dispatch'
+      run: |
+        if [ "${{ github.event.inputs.confirm }}" != "apply" ]; then
+          echo "❌ Confirmation required: please type 'apply' to proceed"
+          exit 1
+        fi
+        echo "✅ Confirmation received"
+
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: "~> 1.6"
+        terraform_wrapper: false
+
+    - name: Cache Terraform
+      uses: actions/cache@v3
+      with:
+        path: |
+          ~/.terraform.d/plugin-cache
+        key: ${{ runner.os }}-terraform-${{ hashFiles('**/.terraform.lock.hcl') }}
+        restore-keys: |
+          ${{ runner.os }}-terraform-
+
+    - name: Configure Terraform plugin cache
+      run: |
+        mkdir -p ~/.terraform.d/plugin-cache
+        echo 'plugin_cache_dir = "$HOME/.terraform.d/plugin-cache"' > ~/.terraformrc
+
+    - name: Create OCI Private Key File
+      run: |
+        echo '${{ secrets.OCI_PRIVATE_KEY }}' | base64 -d > /tmp/oci_private_key.pem
+        chmod 600 /tmp/oci_private_key.pem
+      shell: bash
+
+    - name: Setup SSH Key
+      run: |
+        mkdir -p ~/.ssh
+        echo '${{ secrets.SSH_PRIVATE_KEY }}' | base64 -d > ~/.ssh/id_rsa
+        echo '${{ secrets.SSH_PUBLIC_KEY }}' > ~/.ssh/id_rsa.pub
+        chmod 600 ~/.ssh/id_rsa
+        chmod 644 ~/.ssh/id_rsa.pub
+        ssh-keyscan -H github.com >> ~/.ssh/known_hosts
+      shell: bash
+
+    - name: Terraform Init
+      id: init
+      run: terraform init
+      env:
+        TF_VAR_tenancy_ocid: ${{ secrets.OCI_TENANCY_OCID }}
+        TF_VAR_user_ocid: ${{ secrets.OCI_USER_OCID }}
+        TF_VAR_fingerprint: ${{ secrets.OCI_FINGERPRINT }}
+        TF_VAR_private_key: ${{ secrets.OCI_PRIVATE_KEY }}
+        TF_VAR_region: ${{ secrets.OCI_REGION }}
+        TF_VAR_compartment_ocid: ${{ secrets.OCI_COMPARTMENT_OCID }}
+
+    - name: Terraform Plan
+      id: plan
+      run: |
+        terraform plan \
+          -var="tenancy_ocid=${{ secrets.OCI_TENANCY_OCID }}" \
+          -var="user_ocid=${{ secrets.OCI_USER_OCID }}" \
+          -var="fingerprint=${{ secrets.OCI_FINGERPRINT }}" \
+          -var="private_key=${{ secrets.OCI_PRIVATE_KEY }}" \
+          -var="region=${{ secrets.OCI_REGION }}" \
+          -var="compartment_ocid=${{ secrets.OCI_COMPARTMENT_OCID }}" \
+          -var="ssh_authorized_keys=[\"${{ secrets.SSH_PUBLIC_KEY }}\"]" \
+          -var="server_name=${{ vars.SERVER_NAME || 'minecraft-purpur' }}" \
+          -var="minecraft_version=${{ vars.MINECRAFT_VERSION || '1.20.4' }}" \
+          -var="minecraft_memory=${{ vars.MINECRAFT_MEMORY || '4G' }}" \
+          -var="instance_shape=${{ vars.INSTANCE_SHAPE || 'VM.Standard.A1.Flex' }}" \
+          -var="instance_ocpus=${{ vars.INSTANCE_OCPUS || '2' }}" \
+          -var="instance_memory_in_gbs=${{ vars.INSTANCE_MEMORY_IN_GBS || '12' }}" \
+          -var="allowed_ssh_cidr=${{ vars.ALLOWED_SSH_CIDR || '0.0.0.0/0' }}" \
+          -out=tfplan
+
+    - name: Terraform Apply
+      id: apply
+      run: terraform apply -auto-approve tfplan
+
+    - name: Get Terraform Outputs
+      id: outputs
+      run: |
+        echo "public_ip=$(terraform output -raw public_ip)" >> $GITHUB_OUTPUT
+        echo "ssh_command=$(terraform output -raw ssh_command)" >> $GITHUB_OUTPUT
+        echo "minecraft_address=$(terraform output -raw minecraft_address)" >> $GITHUB_OUTPUT
+        echo "instance_id=$(terraform output -raw instance_id)" >> $GITHUB_OUTPUT
+
+    - name: Wait for Server Setup
+      run: |
+        echo "⏳ Waiting for server setup to complete..."
+        sleep 120
+        echo "✅ Server setup should be complete"
+
+    - name: Verify Server Status
+      run: |
+        PUBLIC_IP="${{ steps.outputs.outputs.public_ip }}"
+        echo "🔍 Checking server connectivity..."
+        
+        # Wait for SSH to be available
+        timeout 300 bash -c "while ! nc -z $PUBLIC_IP 22; do sleep 5; done"
+        echo "✅ SSH is available"
+        
+        # Check if Minecraft port is open
+        if nc -z $PUBLIC_IP 25565; then
+          echo "✅ Minecraft server port is accessible"
+        else
+          echo "⚠️ Minecraft server port not yet accessible (may still be starting)"
+        fi
+
+    - name: Create Deployment Summary
+      run: |
+        cat << EOF >> $GITHUB_STEP_SUMMARY
+        # 🎮 Minecraft Server Deployment Complete!
+
+        ## 📋 Server Information
+        - **Public IP**: \`${{ steps.outputs.outputs.public_ip }}\`
+        - **Instance ID**: \`${{ steps.outputs.outputs.instance_id }}\`
+        - **SSH Command**: \`${{ steps.outputs.outputs.ssh_command }}\`
+        - **Minecraft Address**: \`${{ steps.outputs.outputs.minecraft_address }}\`
+
+        ## 🎯 Quick Actions
+        ### Connect to Server
+        \`\`\`bash
+        ${{ steps.outputs.outputs.ssh_command }}
+        \`\`\`
+
+        ### Minecraft Client Connection
+        Use this address in your Minecraft client:
+        \`\`\`
+        ${{ steps.outputs.outputs.public_ip }}
+        \`\`\`
+
+        ### Server Management
+        \`\`\`bash
+        # Check server status
+        sudo systemctl status purpur
+
+        # View server logs
+        sudo journalctl -u purpur -f
+
+        # Restart server
+        sudo systemctl restart purpur
+        \`\`\`
+
+        ## 🔧 Troubleshooting
+        If the server isn't accessible immediately:
+        1. Wait 5-10 minutes for initial setup to complete
+        2. Check cloud-init status: \`cloud-init status\`
+        3. Check service status: \`sudo systemctl status purpur\`
+        4. View setup logs: \`sudo journalctl -u purpur\`
+
+        ---
+        *Deployment completed at: $(date)*
+        EOF
+
+    - name: Cleanup Sensitive Files
+      if: always()
+      run: |
+        rm -f /tmp/oci_private_key.pem
+        rm -f ~/.ssh/id_rsa
+        rm -f ~/.ssh/id_rsa.pub
+      shell: bash
